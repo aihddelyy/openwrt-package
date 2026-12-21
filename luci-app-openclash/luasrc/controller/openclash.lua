@@ -1830,15 +1830,6 @@ function process_status(name)
 	return result ~= nil and result ~= "" and not result:match("^%s*$")
 end
 
--- Liveness of a start-log session: every LOG_* line refreshes the file's mtime, so a
--- viewer that only tails the file can tell a running run from a settled one by age.
-local START_LOG_IDLE = 10
-
-local function start_log_live(logfile)
-	local stat = fs.stat(logfile)
-	return stat ~= nil and (stat.size or 0) > 0 and os.time() - (stat.mtime or 0) < START_LOG_IDLE
-end
-
 -- One definition of "an updater or the restart it triggers is still running": every
 -- updater keeps a PID file in the job registry until it exits, and the restart runs as
 -- the init script. The watcher defines it as a shell function, the Lua side calls it once.
@@ -1851,14 +1842,6 @@ local OP_RUNNING_DEF =
 -- write the log.
 local function start_log_op_running()
 	return SYS.call(OP_RUNNING_DEF .. "op_running") == 0
-end
-
--- start_log_busy answers whether an operation can still write the file. A download can
--- stay silent for minutes (curl prints nothing while it transfers), and a tail-only
--- viewer would take that quiet stretch for the end of the run, dropping every line of
--- the update and restart that follow.
-local function start_log_busy(logfile)
-	return start_log_live(logfile) or start_log_op_running()
 end
 
 -- grep patterns for the script a viewer asked to follow; the bracket around the first
@@ -1997,16 +1980,13 @@ function action_start()
 	-- disk; any other name is the script that caller just started to follow
 	local script = (HTTP.formvalue("script") or ""):gsub("[^%w_.%-]", "")
 	local patterns = (script ~= "" and script ~= "view") and liveness_patterns(script) or nil
-	-- a viewer that just started an operation must not replay a finished session; keep
-	-- young files (the new run may already have written its first line). EventSource
-	-- repeats the whole URL on every reconnect, so a session that can still receive lines
-	-- must not be wiped here: the replay is skipped by line id and the tail survives
-	if fresh then
-		local first = (fs.readfile(logfile) or ""):match("^([^\n]*)")
-		local ts = first and start_log_time(first)
-		if ts and os.time() - ts > 10 and not start_log_busy(logfile) then
-			fs.writefile(logfile, "")
-		end
+	-- a viewer that just started an operation must not replay a finished session: a run
+	-- that is not live cannot own the file, even when its last line is still inside the
+	-- settle window. EventSource repeats the whole URL on every reconnect, so a running
+	-- operation's file must not be wiped here: its replay is skipped by line id and the
+	-- tail survives
+	if fresh and not start_log_op_running() then
+		fs.writefile(logfile, "")
 	end
 
 	local cmd
@@ -2070,7 +2050,7 @@ function action_start()
 	else
 		-- the log is append-only and several scripts write it: a page-load probe shows it
 		-- only while a start script runs, otherwise it replays output from earlier runs
-		if HTTP.formvalue("probe") == "1" and not start_log_busy(logfile) then
+		if HTTP.formvalue("probe") == "1" and not start_log_op_running() then
 			if sse then
 				sse_frame(nil, "done", "{}")
 			else
@@ -7382,9 +7362,16 @@ local function prepare_oix_sub(token, select_profile, seat, previous)
 	local age_secret = SYS.exec("(. /usr/share/openclash/uci.sh; uci_get_age_secret_keys oixCloud; uci_get_age_secret_keys 'oixCloud - smart') 2>/dev/null") or ""
 	-- A missing geodata file makes the test download it first and fail on cold boot,
 	-- so the test only runs when the database is present; a timeout only warns.
+	-- uWSGI multi-thread workers can mask SIGALRM/SIGTERM (breaking busybox timeout
+	-- timers), so bound this test with an unblockable SIGKILL watchdog.
 	local test_rc = 0
 	if fs.access("/etc/openclash/Country.mmdb") then
-		test_rc = SYS.call("OIX_TEAM_MEMBER_ID=" .. oix_quote(seat) .. " OIX_TOKEN=" .. oix_quote(token) .. " OIX_CLIENT=openclash timeout 30 " .. oix_quote(meta_core_path) .. " -t -d /etc/openclash -f " .. oix_quote(temporary) .. " -age-secret-key " .. oix_quote(age_secret) .. " >/dev/null 2>&1")
+		local test_cmd = "OIX_TEAM_MEMBER_ID=" .. oix_quote(seat)
+			.. " OIX_TOKEN=" .. oix_quote(token)
+			.. " OIX_CLIENT=openclash " .. oix_quote(meta_core_path)
+			.. " -t -d /etc/openclash -f " .. oix_quote(temporary)
+			.. " -age-secret-key " .. oix_quote(age_secret)
+		test_rc = SYS.call("(" .. test_cmd .. " >/dev/null 2>&1 & _oix_pid=$!; ( sleep 30; kill -9 $_oix_pid 2>/dev/null ) & _oix_wd=$!; wait $_oix_pid; _oix_rc=$?; kill -9 $_oix_wd 2>/dev/null; wait $_oix_wd 2>/dev/null; exit $_oix_rc) >/dev/null 2>&1")
 	end
 	if test_rc ~= 0 and test_rc ~= 124 and test_rc ~= 137 and test_rc ~= 143 then
 		return fail("Subscription failed core validation; existing configuration was kept")
@@ -8021,27 +8008,27 @@ local function clients_wireless_online()
 	return online
 end
 
--- stale neighbours are confirmed by a small batch of parallel pings, rotating across
--- polls; the result is written back into the kernel neighbour state the next poll reads
+-- stale neighbours are revalidated by triggering kernel neighbour probes in a small
+-- rotating batch; the kernel writes the resulting state back for the next poll
 local function clients_probe_trigger(cache, candidates)
 	local now = os.time()
-	local pinged = type(cache.ping) == "table" and cache.ping or {}
-	cache.ping = pinged
+	local triggered = type(cache.probe_triggered) == "table" and cache.probe_triggered or {}
+	cache.probe_triggered = triggered
 	local todo = {}
 	for _, item in ipairs(candidates) do
-		if item.dev and now - (tonumber(pinged[item.mac]) or 0) >= CLIENTS_PROBE_TTL then
+		if item.dev and now - (tonumber(triggered[item.mac]) or 0) >= CLIENTS_PROBE_TTL then
 			todo[#todo + 1] = item
 		end
 	end
-	for mac, t in pairs(pinged) do
-		if now - (tonumber(t) or 0) > 600 then pinged[mac] = nil end
+	for mac, t in pairs(triggered) do
+		if now - (tonumber(t) or 0) > 600 then triggered[mac] = nil end
 	end
 	if #todo == 0 then return false end
 	local cursor = (tonumber(cache.probe_cursor) or 0) % #todo
 	local args = {}
 	for i = 1, math.min(#todo, CLIENTS_PROBE_MAX) do
 		local item = todo[(cursor + i - 1) % #todo + 1]
-		pinged[item.mac] = now
+		triggered[item.mac] = now
 		args[#args + 1] = UTIL.shellquote(item.dev) .. " " .. UTIL.shellquote(item.ip) .. " " .. UTIL.shellquote(item.mac)
 	end
 	cache.probe_cursor = (cursor + #args) % #todo
@@ -8226,6 +8213,7 @@ function action_clients_ac()
 	cache.ip_mac = ip_mac
 	local now = os.time()
 	local candidates = {}
+	local probe_pending = false
 	for ip, mac in pairs(ip_mac) do
 		if now - (tonumber(mac.t) or 0) > 600 then ip_mac[ip] = nil end
 	end
@@ -8240,8 +8228,9 @@ function action_clients_ac()
 			if wireless[mac] then
 				d.online = true
 				probe[mac] = { t = now, ok = 1 }
-			-- DELAY/PROBE are transitional states, they are confirmed by ping below
+			-- DELAY/PROBE are transitional states, resolved by kernel neighbour probes below
 			elseif state == "STALE" or state == "DELAY" or state == "PROBE" then
+				if state == "PROBE" then probe_pending = true end
 				local p = probe[mac]
 				-- a known-offline device stays offline until a reply is observed
 				if type(p) == "table" and (now - (tonumber(p.t) or 0) < CLIENTS_PROBE_TTL or p.ok == 0) then
@@ -8251,6 +8240,7 @@ function action_clients_ac()
 				end
 				candidates[#candidates + 1] = { mac = mac, ip = ip, dev = v4_dev[ip] }
 			elseif state == "FAILED" or state == "INCOMPLETE" then
+				if state == "INCOMPLETE" then probe_pending = true end
 				d.online = false
 				probe[mac] = { t = now, ok = 0 }
 				candidates[#candidates + 1] = { mac = mac, ip = ip, dev = v4_dev[ip] }
@@ -8271,7 +8261,7 @@ function action_clients_ac()
 		end
 	end
 
-	local probing = clients_probe_trigger(cache, candidates)
+	local probing = clients_probe_trigger(cache, candidates) or probe_pending
 
 	-- list entries without a current neighbour stay manageable while offline; a MAC is
 	-- paired with its leased or last-seen address so one device keeps one row
